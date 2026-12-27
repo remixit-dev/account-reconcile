@@ -1188,7 +1188,13 @@ class AccountBankStatementLine(models.Model):
             res[item.id] = numerical_tokens, exact_tokens, text_tokens
         return res
 
-    def _do_auto_reconcile_invoices_query(self):
+    def _do_auto_reconcile_invoices_query(self, match_amount=False):
+        """Search the journal items to match with the statement lines.
+
+        :param match_amount: Instead of the text, use the partner and the exact
+            open amount. Only a single candidate is accepted, because there is
+            nothing else to tell two of them apart.
+        """
         self.flush_recordset()
         self.env["account.move"].flush_model()
         self.env["account.move.line"].flush_model()
@@ -1284,7 +1290,18 @@ class AccountBankStatementLine(models.Model):
         query.add_where(
             SQL("%s in %s", SQL.identifier(self._table, "id"), tuple(self.ids))
         )
-        if company.reconcile_invoices_match_text:
+        if match_amount:
+            query.add_where(
+                SQL(
+                    "%s IS NOT NULL AND %s = %s AND %s IN %s",
+                    st_partner,
+                    SQL.identifier(move_line._table, "amount_residual_currency"),
+                    SQL.identifier(self._table, "amount"),
+                    SQL.identifier(account._table, "account_type"),
+                    ("asset_receivable", "liability_payable"),
+                )
+            )
+        elif company.reconcile_invoices_match_text:
             tokens_by_line = self._get_invoice_matching_st_line_tokens()
             token_rows = []
             for st_line in self:
@@ -1392,14 +1409,14 @@ class AccountBankStatementLine(models.Model):
                 )
             )
         query.groupby = SQL.identifier(self._table, "id")
-        if company.reconcile_invoices_unique_matching:
+        if match_amount or company.reconcile_invoices_unique_matching:
             query.having = SQL("COUNT(*) = 1")
         return query
 
-    def _get_reconcile_invoices_matches(self):
+    def _get_reconcile_invoices_matches(self, match_amount=False):
         """Return a list of tuples (statement line id, journal item id).
         All the records must belong to the same company."""
-        query = self._do_auto_reconcile_invoices_query()
+        query = self._do_auto_reconcile_invoices_query(match_amount=match_amount)
         self.env.cr.execute(
             query.select(
                 SQL.identifier(self._table, "id"),
@@ -1421,8 +1438,16 @@ class AccountBankStatementLine(models.Model):
                 or company.reconcile_invoices_match_partner
             ):
                 # Without any criterion, unrelated entries would be matched
-                continue
-            matches += records._get_reconcile_invoices_matches()
+                company_matches = []
+            else:
+                company_matches = records._get_reconcile_invoices_matches()
+            if company.reconcile_invoices_match_amount:
+                records -= self.browse([match[0] for match in company_matches])
+                if records:
+                    company_matches += records._get_reconcile_invoices_matches(
+                        match_amount=True
+                    )
+            matches += company_matches
         done = self.browse()
         for statement_line_id, move_line_id in matches:
             record = self.browse(statement_line_id)

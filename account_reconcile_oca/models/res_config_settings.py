@@ -33,3 +33,6 @@ class ResConfigSettings(models.TransientModel):
         related="company_id.reconcile_invoices_match_text",
         readonly=False,
     )
+    reconcile_invoices_match_amount = fields.Boolean(
+        related="company_id.reconcile_invoices_match_amount", readonly=False
+    )

@@ -102,3 +102,49 @@ class TestReconcileInvoices(TestAccountReconciliationCommon):
         self.assertEqual(lines.company_id, self.company + company_2)
         self.assertEqual(self._get_proposal(lines[0]), invoice)
         self.assertFalse(self._get_proposal(lines[1]))
+
+    def test_amount_disabled(self):
+        self._create_partner_invoice()
+        line = self._create_line("Deposit", self.partner)
+        self.assertFalse(self._get_proposal(line))
+
+    def test_amount_single(self):
+        self.company.reconcile_invoices_match_amount = True
+        invoice = self._create_partner_invoice()
+        self._create_partner_invoice(amount=2000)
+        line = self._create_line("Deposit", self.partner)
+        self.assertEqual(self._get_proposal(line), invoice)
+        line.reconcile_bank_line()
+        self.assertEqual(invoice.amount_residual, 0)
+
+    def test_amount_vendor_bill(self):
+        self.company.reconcile_invoices_match_amount = True
+        bill = self._create_partner_invoice(move_type="in_invoice")
+        line = self._create_line("Payment", self.partner, -1000)
+        self.assertEqual(self._get_proposal(line), bill)
+
+    def test_amount_several(self):
+        self.company.reconcile_invoices_match_amount = True
+        self.company.reconcile_invoices_unique_matching = False
+        self._create_partner_invoice()
+        invoice = self._create_partner_invoice()
+        line = self._create_line("Deposit", self.partner)
+        self.assertFalse(self._get_proposal(line))
+        # The text has priority and tells them apart
+        line = self._create_line(f"Transfer {invoice.name}", self.partner)
+        self.assertEqual(self._get_proposal(line), invoice)
+
+    def test_amount_not_matching(self):
+        self.company.reconcile_invoices_match_amount = True
+        self._create_partner_invoice(amount=2000)
+        line = self._create_line("Deposit", self.partner)
+        self.assertFalse(self._get_proposal(line))
+
+    def test_amount_other_or_no_partner(self):
+        self.company.reconcile_invoices_match_amount = True
+        invoice = self._create_partner_invoice()
+        for partner in (self.other_partner, None):
+            line = self._create_line("Deposit", partner)
+            self.assertFalse(self._get_proposal(line))
+        line = self._create_line(f"Transfer {invoice.name}", self.other_partner)
+        self.assertFalse(self._get_proposal(line))

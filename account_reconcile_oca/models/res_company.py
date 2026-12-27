@@ -48,6 +48,11 @@ class ResCompany(models.Model):
         help="Only consider invoices and bills whose reference or label matches "
         "the payment reference of the bank statement line.",
     )
+    reconcile_invoices_match_amount = fields.Boolean(
+        help="When there is no other match, consider the invoice or bill with the "
+        "same partner and exactly the same open amount as the bank statement line, "
+        "as long as there is only one.",
+    )
 
     def _get_unreconciled_statement_lines_redirect_action(
         self, unreconciled_statement_lines
