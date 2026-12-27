@@ -1232,10 +1232,19 @@ class AccountBankStatementLine(models.Model):
                 SQL.identifier(move_line._table, "move_id"),
             ),
         )
+        st_partner = SQL.identifier(self._table, "partner_id")
+        # Never match the entries of a partner other than the one already set
+        query.add_where(
+            SQL(
+                "(%(st_partner)s IS NULL OR %(st_partner)s IN "
+                "(%(line_partner)s, %(move_partner)s))",
+                st_partner=st_partner,
+                line_partner=SQL.identifier(move_line._table, "partner_id"),
+                move_partner=SQL.identifier(move._table, "partner_id"),
+            )
+        )
         if company.reconcile_invoices_match_partner:
-            st_partner = SQL.identifier(self._table, "partner_id")
-            aml_partner = SQL.identifier(move_line._table, "partner_id")
-            query.add_where(SQL("%s = %s", aml_partner, st_partner))
+            query.add_where(SQL("%s IS NOT NULL", st_partner))
             partners = company.reconcile_invoices_match_partner_ids
             if partners:
                 query.add_where(
@@ -1387,17 +1396,35 @@ class AccountBankStatementLine(models.Model):
             query.having = SQL("COUNT(*) = 1")
         return query
 
+    def _get_reconcile_invoices_matches(self):
+        """Return a list of tuples (statement line id, journal item id).
+        All the records must belong to the same company."""
+        query = self._do_auto_reconcile_invoices_query()
+        self.env.cr.execute(
+            query.select(
+                SQL.identifier(self._table, "id"),
+                SQL(
+                    "max(%s)",
+                    SQL.identifier(self.env["account.move.line"]._table, "id"),
+                ),
+            )
+        )
+        return self.env.cr.fetchall()
+
     def _do_auto_reconcile_invoices(self):
         if not self:
             return self, self
-        query = self._do_auto_reconcile_invoices_query()
-        query_st = query.select(
-            SQL.identifier(self._table, "id"),
-            SQL("max(%s)", SQL.identifier(self.env["account.move.line"]._table, "id")),
-        )
-        self.env.cr.execute(query_st)
+        matches = []
+        for company, records in self.grouped("company_id").items():
+            if not (
+                company.reconcile_invoices_match_text
+                or company.reconcile_invoices_match_partner
+            ):
+                # Without any criterion, unrelated entries would be matched
+                continue
+            matches += records._get_reconcile_invoices_matches()
         done = self.browse()
-        for statement_line_id, move_line_id in self.env.cr.fetchall():
+        for statement_line_id, move_line_id in matches:
             record = self.browse(statement_line_id)
             liquidity_lines, suspense_lines, other_lines = record._seek_for_lines()
             data = []

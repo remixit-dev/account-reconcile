@@ -24,6 +24,7 @@ class ResCompany(models.Model):
         "invoice or bill is found.",
     )
     reconcile_invoices_unique_matching = fields.Boolean(
+        default=True,
         help="Only reconcile automatically when exactly one matching invoice "
         "or bill is found.",
     )
@@ -43,6 +44,7 @@ class ResCompany(models.Model):
         "belongs to one of the selected categories.",
     )
     reconcile_invoices_match_text = fields.Boolean(
+        default=True,
         help="Only consider invoices and bills whose reference or label matches "
         "the payment reference of the bank statement line.",
     )
