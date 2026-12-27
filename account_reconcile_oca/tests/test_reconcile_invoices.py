@@ -43,6 +43,39 @@ class TestReconcileInvoices(TestAccountReconciliationCommon):
             }
         )
 
+    def _create_payment(
+        self,
+        amount=1000,
+        payment_type="inbound",
+        partner=None,
+        journal=None,
+        post=True,
+        **vals,
+    ):
+        """Create a payment that is not applied to any invoice."""
+        payment = self.env["account.payment"].create(
+            {
+                "payment_type": payment_type,
+                "partner_type": "customer" if payment_type == "inbound" else "supplier",
+                "partner_id": (partner or self.partner).id,
+                "journal_id": (journal or self.bank_journal_euro).id,
+                "amount": amount,
+                "date": time.strftime("%Y-07-10"),
+                **vals,
+            }
+        )
+        if post:
+            payment.action_post()
+        return payment
+
+    def _pay_invoice(self, invoice):
+        return (
+            self.env["account.payment.register"]
+            .with_context(active_model="account.move", active_ids=invoice.ids)
+            .create({"journal_id": self.bank_journal_euro.id})
+            ._create_payments()
+        )
+
     def _get_proposal(self, line):
         """Return the invoices proposed, checking that nothing is reconciled."""
         self.assertFalse(line.is_reconciled)
@@ -216,3 +249,180 @@ class TestReconcileInvoices(TestAccountReconciliationCommon):
             self.assertFalse(self._get_proposal(line))
         line = self._create_line(f"Transfer {invoice.name}", self.other_partner)
         self.assertFalse(self._get_proposal(line))
+
+    def test_amount_payment(self):
+        """The payment of an invoice is proposed, and then matched with the bank."""
+        self.company.reconcile_invoices_match_amount = True
+        for move_type, amount in (("out_invoice", 1000), ("in_invoice", -1000)):
+            with self.subTest(move_type=move_type):
+                invoice = self._create_partner_invoice(move_type=move_type, ref="Ref")
+                payment = self._pay_invoice(invoice)
+                self.assertFalse(payment.payment_method_line_id.payment_account_id)
+                self.assertTrue(payment.outstanding_account_id)
+                self.assertFalse(payment.is_matched)
+                line = self._create_line("Bank move", self.partner, amount)
+                self.assertEqual(self._get_proposal(line), payment.move_id)
+                line.reconcile_bank_line()
+                self.assertTrue(line.is_reconciled)
+                self.assertTrue(payment.is_matched)
+                # It is not proposed again
+                line = self._create_line("Bank move", self.partner, amount)
+                self.assertFalse(self._get_proposal(line))
+
+    def test_amount_payment_bill_named(self):
+        """The label of the payment has the reference of the bill, not its name."""
+        self.company.reconcile_invoices_match_amount = True
+        bill = self._create_partner_invoice(move_type="in_invoice", ref="A-77881")
+        payment = self._pay_invoice(bill)
+        self._create_payment(payment_type="outbound")
+        for text in (bill.ref, bill.name):
+            line = self._create_line(f"Payment {text}", self.partner, -1000)
+            self.assertEqual(self._get_proposal(line), payment.move_id, text)
+
+    def test_amount_payment_disabled(self):
+        self._create_payment()
+        line = self._create_line("Deposit", self.partner)
+        self.assertFalse(self._get_proposal(line))
+
+    def test_amount_payment_unapplied(self):
+        """Only the outstanding item counts, and only in its direction."""
+        self.company.reconcile_invoices_match_amount = True
+        for payment_type, amount in (("inbound", 1000), ("outbound", -1000)):
+            with self.subTest(payment_type=payment_type):
+                payment = self._create_payment(payment_type=payment_type)
+                line = self._create_line("Bank move", self.partner, -amount)
+                self.assertFalse(self._get_proposal(line))
+                line = self._create_line("Bank move", self.partner, amount)
+                self.assertEqual(self._get_proposal(line), payment.move_id)
+                line.reconcile_bank_line()
+                self.assertTrue(payment.is_matched)
+                self.assertFalse(payment.is_reconciled)
+
+    def test_amount_payment_unapplied_opposite_bill(self):
+        """The receivable item of a customer payment does not hide a bill."""
+        self.company.reconcile_invoices_match_amount = True
+        self._create_payment()
+        bill = self._create_partner_invoice(move_type="in_invoice")
+        line = self._create_line("Payment", self.partner, -1000)
+        self.assertEqual(self._get_proposal(line), bill)
+
+    def test_amount_payment_configured_account(self):
+        self.company.reconcile_invoices_match_amount = True
+        outstanding_account = self.env["account.account"].create(
+            {
+                "name": "Outstanding test",
+                "code": "OUTTEST",
+                "account_type": "asset_current",
+                "reconcile": True,
+            }
+        )
+        self.bank_journal_euro.inbound_payment_method_line_ids.payment_account_id = (
+            outstanding_account
+        )
+        payment = self._create_payment()
+        self.assertEqual(payment.outstanding_account_id, outstanding_account)
+        line = self._create_line("Deposit", self.partner)
+        self.assertEqual(self._get_proposal(line), payment.move_id)
+
+    def test_amount_payment_and_invoice(self):
+        self.company.reconcile_invoices_match_amount = True
+        self.company.reconcile_invoices_unique_matching = False
+        for payment_type, move_type, amount in (
+            ("inbound", "out_invoice", 1000),
+            ("outbound", "in_invoice", -1000),
+        ):
+            with self.subTest(payment_type=payment_type):
+                self._create_payment(payment_type=payment_type)
+                self._create_partner_invoice(move_type=move_type)
+                line = self._create_line("Bank move", self.partner, amount)
+                self.assertFalse(self._get_proposal(line))
+
+    def test_amount_payment_several(self):
+        self.company.reconcile_invoices_match_amount = True
+        for payment_type, amount in (("inbound", 1000), ("outbound", -1000)):
+            with self.subTest(payment_type=payment_type):
+                self._create_payment(payment_type=payment_type)
+                self._create_payment(payment_type=payment_type)
+                line = self._create_line("Bank move", self.partner, amount)
+                self.assertFalse(self._get_proposal(line))
+
+    def test_amount_payment_not_matching(self):
+        self.company.reconcile_invoices_match_amount = True
+        self._create_payment(amount=2000)
+        self._create_payment(partner=self.other_partner)
+        line = self._create_line("Deposit", self.partner)
+        self.assertFalse(self._get_proposal(line))
+        line = self._create_line("Deposit")
+        self.assertFalse(self._get_proposal(line))
+
+    def test_amount_payment_other_journal(self):
+        self.company.reconcile_invoices_match_amount = True
+        other_journal = self.bank_journal_euro.copy()
+        other_payment = self._create_payment(journal=other_journal)
+        line = self._create_line("Deposit", self.partner)
+        self.assertFalse(self._get_proposal(line))
+        # Both payments use the same outstanding account
+        payment = self._create_payment()
+        self.assertEqual(
+            payment.outstanding_account_id, other_payment.outstanding_account_id
+        )
+        line = self._create_line("Deposit", self.partner)
+        self.assertEqual(self._get_proposal(line), payment.move_id)
+
+    def test_amount_payment_other_company(self):
+        self.company.reconcile_invoices_match_amount = True
+        company_2 = self.setup_other_company()["company"]
+        journal_2 = self.env["account.journal"].search(
+            [("type", "=", "bank"), ("company_id", "=", company_2.id)], limit=1
+        )
+        payment = self._create_payment(journal=journal_2)
+        self.assertEqual(payment.company_id, company_2)
+        self.assertEqual(payment.move_id.state, "posted")
+        line = self._create_line("Deposit", self.partner)
+        self.assertFalse(self._get_proposal(line))
+
+    def test_amount_payment_not_valid(self):
+        self.company.reconcile_invoices_match_amount = True
+        self._create_payment(post=False)
+        self._create_payment().action_draft()
+        self._create_payment().action_cancel()
+        # The entry of a rejected payment is still posted
+        rejected = self._create_payment()
+        rejected.action_reject()
+        self.assertEqual(rejected.move_id.state, "posted")
+        line = self._create_line("Deposit", self.partner)
+        self.assertFalse(self._get_proposal(line))
+
+    def test_amount_payment_transfer(self):
+        """Both items of a transfer may be in the same account, but only the one of
+        the bank is proposed."""
+        self.company.reconcile_invoices_match_amount = True
+        transfer_account = self.company.transfer_account_id
+        self.bank_journal_euro.outbound_payment_method_line_ids.payment_account_id = (
+            transfer_account
+        )
+        payment = self._create_payment(
+            payment_type="outbound",
+            partner=self.company.partner_id,
+            destination_account_id=transfer_account.id,
+        )
+        self.assertEqual(payment.move_id.line_ids.account_id, transfer_account)
+        line = self._create_line("Transfer", self.company.partner_id)
+        self.assertFalse(self._get_proposal(line))
+        line = self._create_line("Transfer", self.company.partner_id, -1000)
+        self.assertEqual(self._get_proposal(line), payment.move_id)
+
+    def test_amount_payment_auto_reconcile(self):
+        self.company.reconcile_invoices_match_amount = True
+        self.company.reconcile_invoices_auto_reconcile = True
+        for payment_type, amount in (("inbound", 1000), ("outbound", -1000)):
+            with self.subTest(payment_type=payment_type):
+                payment = self._create_payment(payment_type=payment_type)
+                line = self._create_line("Bank move", self.partner, amount)
+                self.assertTrue(line.is_reconciled)
+                self.assertTrue(payment.is_matched)
+                # Two candidates are not reconciled either
+                self._create_payment(payment_type=payment_type)
+                self._create_payment(payment_type=payment_type)
+                line = self._create_line("Bank move", self.partner, amount)
+                self.assertFalse(self._get_proposal(line))

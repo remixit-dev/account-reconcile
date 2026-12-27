@@ -1235,12 +1235,14 @@ class AccountBankStatementLine(models.Model):
         """Search the journal items to match with the statement lines.
 
         :param match_amount: Instead of the text, use the partner and the exact
-            open amount. Only a single candidate is accepted, because there is
-            nothing else to tell two of them apart.
+            open amount of the invoices, bills and outstanding payments. Only a
+            single candidate is accepted, because there is nothing else to tell
+            two of them apart.
         """
         self.flush_recordset()
         self.env["account.move"].flush_model()
         self.env["account.move.line"].flush_model()
+        self.env["account.payment"].flush_model()
         query = Query(self.env, self._table, self._table_sql)
         move = self.env["account.move"]
         move_line = self.env["account.move.line"]
@@ -1337,7 +1339,8 @@ class AccountBankStatementLine(models.Model):
         if named_moves:
             # When the text names some entries, do not match any other one, even if
             # they share the digits (INV/2026/00001 and BILL/2026/00001). The
-            # payments of the named entries have their name in the label.
+            # payments of the named entries have their name in the label, or the
+            # reference of the vendor bill instead.
             query.add_where(
                 SQL(
                     """(%(st_id)s NOT IN %(named_ids)s OR EXISTS (
@@ -1346,6 +1349,13 @@ class AccountBankStatementLine(models.Model):
                             %(move_name)s = named.name
                             OR STRPOS(%(line_name)s, named.name) > 0
                             OR STRPOS(%(move_ref)s, named.name) > 0
+                            OR EXISTS (
+                                SELECT 1 FROM account_move__account_payment AS rel
+                                JOIN account_move AS paid ON paid.id = rel.invoice_id
+                                WHERE rel.payment_id = %(line_payment)s
+                                AND paid.name = named.name
+                                AND paid.company_id = %(line_company)s
+                            )
                         )
                     ))""",
                     st_id=SQL.identifier(self._table, "id"),
@@ -1354,17 +1364,55 @@ class AccountBankStatementLine(models.Model):
                     move_name=SQL.identifier(move._table, "name"),
                     line_name=SQL.identifier(move_line._table, "name"),
                     move_ref=SQL.identifier(move._table, "ref"),
+                    line_payment=SQL.identifier(move_line._table, "payment_id"),
+                    line_company=SQL.identifier(move_line._table, "company_id"),
                 )
             )
         if match_amount:
+            payment = self.env["account.payment"]
+            query.add_join(
+                "LEFT JOIN",
+                payment._table,
+                payment._table,
+                SQL(
+                    "%s = %s",
+                    SQL.identifier(payment._table, "id"),
+                    SQL.identifier(move_line._table, "payment_id"),
+                ),
+            )
             query.add_where(
                 SQL(
-                    "%s IS NOT NULL AND %s = %s AND %s IN %s",
+                    "%s IS NOT NULL AND %s = %s",
                     st_partner,
                     SQL.identifier(move_line._table, "amount_residual_currency"),
                     SQL.identifier(self._table, "amount"),
-                    SQL.identifier(account._table, "account_type"),
-                    ("asset_receivable", "liability_payable"),
+                )
+            )
+            # A payment is found by its outstanding item in the same bank journal.
+            # The receivable/payable item of an unapplied payment is never a
+            # candidate: it has the opposite direction and it is waiting for an
+            # invoice, not for the bank.
+            query.add_where(
+                SQL(
+                    """CASE WHEN %(payment_id)s IS NULL
+                        THEN %(account_type)s IN %(invoice_types)s
+                        ELSE %(line_account)s = %(outstanding_account)s
+                            AND %(line_journal)s = %(st_journal)s
+                            AND %(payment_state)s IN ('in_process', 'paid')
+                            AND (%(payment_type)s = 'inbound') = (%(st_amount)s > 0)
+                        END""",
+                    payment_id=SQL.identifier(payment._table, "id"),
+                    account_type=SQL.identifier(account._table, "account_type"),
+                    invoice_types=("asset_receivable", "liability_payable"),
+                    line_account=SQL.identifier(move_line._table, "account_id"),
+                    outstanding_account=SQL.identifier(
+                        payment._table, "outstanding_account_id"
+                    ),
+                    line_journal=SQL.identifier(move_line._table, "journal_id"),
+                    st_journal=SQL.identifier(self._table, "journal_id"),
+                    payment_state=SQL.identifier(payment._table, "state"),
+                    payment_type=SQL.identifier(payment._table, "payment_type"),
+                    st_amount=SQL.identifier(self._table, "amount"),
                 )
             )
         elif company.reconcile_invoices_match_text:

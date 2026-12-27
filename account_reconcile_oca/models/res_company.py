@@ -49,9 +49,9 @@ class ResCompany(models.Model):
         "the payment reference of the bank statement line.",
     )
     reconcile_invoices_match_amount = fields.Boolean(
-        help="When there is no other match, consider the invoice or bill with the "
-        "same partner and exactly the same open amount as the bank statement line, "
-        "as long as there is only one.",
+        help="When there is no other match, consider the invoice, bill or outstanding "
+        "payment of the same bank journal with the same partner and exactly the same "
+        "open amount as the bank statement line, as long as there is only one.",
     )
 
     def _get_unreconciled_statement_lines_redirect_action(

@@ -55,7 +55,7 @@
                     </setting>
                     <setting
                         id="reconcile_invoices_match_amount"
-                        help="When there is no other match, use the only invoice/bill of the partner with exactly the same open amount"
+                        help="When there is no other match, use the only invoice, bill or outstanding payment (of the same bank journal) of the partner with exactly the same open amount"
                     >
                         <field
                             name="reconcile_invoices_match_amount"
