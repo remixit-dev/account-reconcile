@@ -15,6 +15,13 @@ from odoo import Command, api, fields, models, tools
 from odoo.exceptions import UserError
 from odoo.tools import SQL, Query, float_compare, float_is_zero, html2plaintext
 
+YEAR_REGEX = re.compile(r"(19|20)\d{2}")
+DATE_REGEX = re.compile(
+    r"\d{1,2}[/.-]\d{1,2}[/.-](\d{4}|\d{2})"
+    r"|\d{4}[/.-]\d{1,2}[/.-]\d{1,2}"
+    r"|\d{1,2}[/.-]\d{4}"
+)
+
 
 class AccountBankStatementLine(models.Model):
     _name = "account.bank.statement.line"
@@ -1167,12 +1174,13 @@ class AccountBankStatementLine(models.Model):
             exact_tokens = []
             text_tokens = []
             for text_value in st_line_text_values:
+                raw_tokens = (text_value or "").split()
                 tokens = [
                     "".join(x for x in token if re.match(r"[0-9a-zA-Z\s]", x))
-                    for token in (text_value or "").split()
+                    for token in raw_tokens
                 ]
                 # Numerical tokens
-                for token in tokens:
+                for raw_token, token in zip(raw_tokens, tokens, strict=True):
                     # The token is too short to be significant.
                     if len(token) < significant_token_size:
                         continue
@@ -1181,12 +1189,47 @@ class AccountBankStatementLine(models.Model):
                     # The token is too short after formatting to be significant.
                     if len(formatted_token) < significant_token_size:
                         continue
+                    # A year is shared by unrelated entries, and so is a date
+                    # unless the partner is known.
+                    raw_token = raw_token.strip(".,;:()[]#")
+                    if YEAR_REGEX.fullmatch(raw_token) or (
+                        not item.partner_id and DATE_REGEX.fullmatch(raw_token)
+                    ):
+                        continue
                     numerical_tokens.append(formatted_token)
                 # Exact tokens.
                 if len(tokens) == 1:
                     exact_tokens.append(text_value)
             res[item.id] = numerical_tokens, exact_tokens, text_tokens
         return res
+
+    def _get_invoice_matching_named_moves(self):
+        """Return the names of the posted entries that are literally written in the
+        statement lines, as a list of tuples (statement line id, entry name)."""
+        lines_by_name = defaultdict(set)
+        for line in self:
+            for text_value in line._get_st_line_text_values_for_matching():
+                for token in text_value.split():
+                    token = token.strip(".,;:()[]#").upper()
+                    if re.search(r"[A-Z]", token) and re.search(r"[0-9]", token):
+                        lines_by_name[token].add(line.id)
+        moves = (
+            self.env["account.move"]
+            .sudo()
+            .search_fetch(
+                [
+                    ("name", "in", list(lines_by_name)),
+                    ("state", "=", "posted"),
+                    ("company_id", "in", self.company_id.ids),
+                ],
+                ["name"],
+            )
+        )
+        return [
+            (line_id, name)
+            for name in set(moves.mapped("name"))
+            for line_id in lines_by_name[name]
+        ]
 
     def _do_auto_reconcile_invoices_query(self, match_amount=False):
         """Search the journal items to match with the statement lines.
@@ -1290,6 +1333,29 @@ class AccountBankStatementLine(models.Model):
         query.add_where(
             SQL("%s in %s", SQL.identifier(self._table, "id"), tuple(self.ids))
         )
+        named_moves = self._get_invoice_matching_named_moves()
+        if named_moves:
+            # When the text names some entries, do not match any other one, even if
+            # they share the digits (INV/2026/00001 and BILL/2026/00001). The
+            # payments of the named entries have their name in the label.
+            query.add_where(
+                SQL(
+                    """(%(st_id)s NOT IN %(named_ids)s OR EXISTS (
+                        SELECT 1 FROM (VALUES %(named)s) AS named (st_line_id, name)
+                        WHERE named.st_line_id = %(st_id)s AND (
+                            %(move_name)s = named.name
+                            OR STRPOS(%(line_name)s, named.name) > 0
+                            OR STRPOS(%(move_ref)s, named.name) > 0
+                        )
+                    ))""",
+                    st_id=SQL.identifier(self._table, "id"),
+                    named_ids=tuple(line_id for line_id, _name in named_moves),
+                    named=SQL(", ").join(SQL("%s", named) for named in named_moves),
+                    move_name=SQL.identifier(move._table, "name"),
+                    line_name=SQL.identifier(move_line._table, "name"),
+                    move_ref=SQL.identifier(move._table, "ref"),
+                )
+            )
         if match_amount:
             query.add_where(
                 SQL(
@@ -1396,6 +1462,19 @@ class AccountBankStatementLine(models.Model):
                         )
                     )
                 query.add_where(SQL("(%s)", SQL(" OR ").join(conditions)))
+                # The digits or a word may be shared by unrelated entries, so
+                # something else has to agree: the name of the entry (checked
+                # above), the partner (idem) or the open amount.
+                query.add_where(
+                    SQL(
+                        "(%s IN %s OR %s IS NOT NULL OR %s = %s)",
+                        SQL.identifier(self._table, "id"),
+                        tuple(line_id for line_id, _name in named_moves) or (0,),
+                        st_partner,
+                        SQL.identifier(move_line._table, "amount_residual_currency"),
+                        SQL.identifier(self._table, "amount"),
+                    )
+                )
         past_months_limit = company.reconcile_invoices_past_months_limit
         if past_months_limit:
             date_limit = fields.Date.context_today(self) - relativedelta(

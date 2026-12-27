@@ -2,6 +2,7 @@
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
 import time
 
+from odoo.exceptions import UserError
 from odoo.tests import tagged
 
 from .common import TestAccountReconciliationCommon
@@ -75,6 +76,65 @@ class TestReconcileInvoices(TestAccountReconciliationCommon):
         line = self._create_line("Payment F-778801 bill", self.partner, -1000)
         self.assertEqual(self._get_proposal(line), bill)
 
+    def test_text_year_and_date(self):
+        """A year or a date is not enough to match an entry."""
+        self._create_partner_invoice(ref="Services December 2026")
+        for text in ("2026", "Payment 2026", "Deposit (2026)"):
+            for partner in (self.partner, None):
+                line = self._create_line(text, partner)
+                self.assertFalse(self._get_proposal(line), text)
+        self._create_partner_invoice(ref="27/12/2026")
+        for text in ("27/12/2026", "Deposit 27-12-2026", "Deposit 27.12.2026"):
+            line = self._create_line(text, amount=10)
+            self.assertFalse(self._get_proposal(line), text)
+
+    def test_text_shared_digits(self):
+        """Without partner, the digits need the same open amount."""
+        invoice = self._create_partner_invoice(ref="Phone 55551234")
+        line = self._create_line("Transfer 5555-1234", amount=10)
+        self.assertFalse(self._get_proposal(line))
+        line = self._create_line("Transfer 5555-1234")
+        self.assertEqual(self._get_proposal(line), invoice)
+        line = self._create_line("Transfer 5555-1234", self.partner, 10)
+        self.assertEqual(self._get_proposal(line), invoice)
+
+    def test_text_partial_no_partner(self):
+        invoice = self._create_partner_invoice()
+        line = self._create_line(f"Transfer {invoice.name}, thanks", amount=400)
+        self.assertEqual(self._get_proposal(line), invoice)
+        line.reconcile_bank_line()
+        self.assertEqual(invoice.amount_residual, 600)
+
+    def test_text_other_entry_named(self):
+        """The entry named in the text is already paid, and another one of other
+        partner has the same digits."""
+        invoice = self._create_partner_invoice()
+        other_invoice = self._create_invoice(
+            invoice_amount=1000,
+            currency_id=self.currency_euro_id,
+            partner_id=self.other_partner.id,
+        )
+        other_invoice.name = f"OTHER{invoice.name[invoice.name.index('/') :]}"
+        other_invoice.action_post()
+        line = self._create_line(f"Transfer {invoice.name}")
+        self.assertEqual(self._get_proposal(line), invoice)
+        line.reconcile_bank_line()
+        line = self._create_line(f"Transfer {invoice.name}")
+        self.assertFalse(self._get_proposal(line))
+
+    def test_two_lines_same_invoice(self):
+        invoice = self._create_partner_invoice()
+        lines = self.env["account.bank.statement.line"]
+        for _i in range(2):
+            lines += self._create_line(f"Transfer {invoice.name}", self.partner)
+            self.assertEqual(self._get_proposal(lines[-1]), invoice)
+        lines[0].reconcile_bank_line()
+        with self.assertRaises(UserError), self.env.cr.savepoint():
+            lines[1].reconcile_bank_line()
+        lines[1].invalidate_recordset()
+        lines[1].clean_reconcile()
+        self.assertFalse(self._get_proposal(lines[1]))
+
     def test_no_criterion(self):
         self.company.reconcile_invoices_match_text = False
         self.company.reconcile_invoices_unique_matching = False
@@ -133,6 +193,14 @@ class TestReconcileInvoices(TestAccountReconciliationCommon):
         # The text has priority and tells them apart
         line = self._create_line(f"Transfer {invoice.name}", self.partner)
         self.assertEqual(self._get_proposal(line), invoice)
+
+    def test_amount_other_entry_named(self):
+        """The amount is not enough when the text names other entries."""
+        self.company.reconcile_invoices_match_amount = True
+        invoices = self._create_partner_invoice(500) + self._create_partner_invoice(500)
+        self._create_partner_invoice()
+        line = self._create_line(" ".join(invoices.mapped("name")), self.partner)
+        self.assertFalse(self._get_proposal(line))
 
     def test_amount_not_matching(self):
         self.company.reconcile_invoices_match_amount = True
